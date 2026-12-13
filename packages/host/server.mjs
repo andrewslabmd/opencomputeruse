@@ -163,7 +163,11 @@ export class Host {
       client.authenticated = true; client.name = String(message.name || 'Local client').slice(0, 100); await this.publish(); return { client: client.id, version: VERSION };
     }
     switch (message.method) {
-      case 'status': return this.status();
+      case 'status': {
+        // Only query the helper on demand, never for background status.json writes.
+        const locked = await this.reader.sessionLocked?.();
+        return { ...this.status(), session_locked: locked ?? null };
+      }
       case 'resume': await this.setPaused(false); await this.publish(); return this.status();
       case 'pause':
         try { await this.setPaused(true); }

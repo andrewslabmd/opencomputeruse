@@ -189,8 +189,15 @@ private struct HelperResponse: Encodable {
     let stdout: String?
     let stderr: String?
     let error: String?
+    var errorCode: String? = nil
+    var sessionLocked: Bool? = nil
     var retrySnapshotIdentity: NativeProcessIdentity? = nil
-    enum CodingKeys: String, CodingKey { case id, granted, success, stdout, stderr, error }
+    enum CodingKeys: String, CodingKey { case id, granted, success, stdout, stderr, error, errorCode, sessionLocked }
+}
+
+private func sessionLocked() -> Bool? {
+    guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return nil }
+    return session["CGSSessionScreenIsLocked"] as? Bool ?? false
 }
 
 private final class ComputerUseHelper {
@@ -325,7 +332,7 @@ private final class ComputerUseHelper {
             }
             return
         }
-        let controlActions = ["setCaptureMode", "captureMode", "permissionStatus", "screenRecording", "accessibility", "eventSynthesizing", "releaseActionFocus", "listApplications", "resolveApplication"]
+        let controlActions = ["setCaptureMode", "captureMode", "permissionStatus", "sessionStatus", "screenRecording", "accessibility", "eventSynthesizing", "releaseActionFocus", "listApplications", "resolveApplication"]
         if !controlActions.contains(request.action) {
             guard queuedNativeRequests.insert(requestURL).inserted else { return }
             let owner: NativeProcessIdentity?
@@ -382,9 +389,13 @@ private final class ComputerUseHelper {
             } catch { response = self.captureResponse(id: request.id, error: error.localizedDescription) }
         case "permissionStatus":
             response = self.permissionStatus(id: request.id)
+        case "sessionStatus":
+            response = HelperResponse(id: request.id, granted: nil, success: true, stdout: nil, stderr: nil, error: nil,
+                sessionLocked: sessionLocked())
         case "listApplications":
             if let data = try? JSONEncoder().encode(NativeAppList.current()) {
-                response = HelperResponse(id: request.id, granted: nil, success: true, stdout: String(data: data, encoding: .utf8), stderr: nil, error: nil)
+                response = HelperResponse(id: request.id, granted: nil, success: true, stdout: String(data: data, encoding: .utf8),
+                    stderr: nil, error: nil, sessionLocked: sessionLocked())
             } else { response = self.captureResponse(id: request.id, error: "Could not encode the application list") }
         case "resolveApplication":
             // Read-only: which running process an app target names, if any.
@@ -1053,6 +1064,7 @@ private final class ComputerUseHelper {
     private func snapshotReadFailure(_ request: HelperRequest, error: Error, identity: NativeProcessIdentity) -> HelperResponse {
         self.invalidateSnapshot()
         var failure = self.captureResponse(id: request.id, error: error.localizedDescription)
+        failure.errorCode = (error as? NativeInteractionFailure)?.code
         if (error as? AccessibilitySnapshotAttributes.ReadFailure)?.nativeError == .invalidUIElement,
            (try? NativeProcessIdentity.read(identity.pid)) == identity {
             do {
@@ -1565,7 +1577,8 @@ private final class ComputerUseHelper {
         guard !matched.isEmpty else {
             if axWindowsCode == .success && inventoriedAXWindows.isEmpty { return nil }
             if !cgWindows.isEmpty {
-                throw NativeInteractionFailure(code: "window_mapping_failed", message: "Window mapping failed: \(cgWindows.count) visible Window Server candidates, \(accessibilityWindows.count) AX roots, no validated matches (AXWindows code \(axWindowsCode.rawValue)).")
+                throw NativeWindowIdentity.mappingFailure(visibleWindows: cgWindows.count, axRoots: accessibilityWindows.count,
+                    axWindowsCode: axWindowsCode, sessionLocked: sessionLocked())
             }
             return nil
         }

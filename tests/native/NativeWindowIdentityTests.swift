@@ -3,6 +3,18 @@ import XCTest
 
 final class NativeWindowIdentityTests: XCTestCase {
     private let frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+    func testLockedSessionExplainsWindowMappingFailure() {
+        let failure = NativeWindowIdentity.mappingFailure(visibleWindows: 3, axRoots: 0, axWindowsCode: .success, sessionLocked: true)
+        XCTAssertEqual(failure.code, "session_locked")
+        XCTAssertEqual(failure.localizedDescription, "The Mac is locked. Windows cannot be read until the Mac is unlocked.")
+    }
+    func testUnlockedOrUnknownSessionKeepsWindowMappingDiagnostic() {
+        for locked in [false, nil] {
+            let failure = NativeWindowIdentity.mappingFailure(visibleWindows: 3, axRoots: 0, axWindowsCode: .success, sessionLocked: locked)
+            XCTAssertEqual(failure.code, "window_mapping_failed")
+            XCTAssertEqual(failure.localizedDescription, "Window mapping failed: 3 visible Window Server candidates, 0 AX roots, no validated matches (AXWindows code 0).")
+        }
+    }
     func testExactWindowIdentityDistinguishesEqualFrames() {
         let candidates = [NativeWindowIdentity.Candidate(id: 1, frame: frame, fallbackAllowed: true),
             NativeWindowIdentity.Candidate(id: 2, frame: frame, fallbackAllowed: true)]

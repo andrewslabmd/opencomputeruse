@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { Host } from '../../packages/host/server.mjs';
 import { Client } from '../../packages/cli/client.mjs';
 import { Broker } from '../../packages/host/broker.mjs';
-import { MAX_FRAME } from '../../packages/protocol/index.mjs';
+import { MAX_FRAME, VERSION } from '../../packages/protocol/index.mjs';
 
 const target = (pid = 101, main_window_id = 7) => ({ pid, app_name: 'Fixture', bundle_id: 'test.fixture', window_ids: [7, 9], main_window_id });
 const observe = (client, app_target = 'Fixture') => client.request('tools/call', { name: 'use_observe', arguments: { app_target } });
@@ -123,7 +123,7 @@ test('concurrent reader sees complete targets through writes and atomic shutdown
 });
 
 // Exercise the real engine and broker using the helper's file protocol, without native actions.
-async function engineFixture(t, raw) {
+async function engineFixture(t, raw, responses = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'ocu-engine-targets-'));
   const events = [], requests = [];
   const broker = new Broker(process.execPath, ['packages/engine/computer-use-mcp.mjs'],
@@ -148,7 +148,7 @@ async function engineFixture(t, raw) {
         if (request.action === 'accessibilityInteraction') payload = { status: 'completed', behavior: 'press', native_operations: [] };
         await rm(join(directory, name));
         const path = join(directory, `response-${request.id}.json`);
-        await writeFile(path + '.tmp', JSON.stringify({ id: request.id, success: true, stdout: JSON.stringify(payload) }));
+        await writeFile(path + '.tmp', JSON.stringify({ id: request.id, success: true, stdout: JSON.stringify(payload), ...responses[request.action] }));
         await rename(path + '.tmp', path);
       }
       await tick();
@@ -157,6 +157,38 @@ async function engineFixture(t, raw) {
   t.after(async () => { await broker.stop(); running = false; await worker; await rm(directory, { recursive: true, force: true }); if (failure) throw failure; });
   return { broker, events, requests, raw };
 }
+test('observe exposes session_locked in MCP text and metadata', async t => {
+  const error = 'The Mac is locked. Windows cannot be read until the Mac is unlocked.';
+  const responses = { accessibilitySnapshot: { success: false, error, errorCode: 'session_locked' } };
+  const { broker, events } = await engineFixture(t, null, responses);
+  await broker.start();
+  const result = await observe(broker);
+  assert.equal(result.isError, true);
+  assert.deepEqual(result._meta, { code: 'session_locked', surface: 'use' });
+  const [message, metadata] = result.content[0].text.split('\n\n');
+  assert.equal(message, error);
+  assert.deepEqual(JSON.parse(metadata), result._meta);
+  assert.deepEqual(events, []);
+  responses.accessibilitySnapshot = { success: false, error: 'Window mapping failed', errorCode: 'window_mapping_failed' };
+  const unlocked = await observe(broker);
+  assert.equal(unlocked._meta.code, 'computer_use_observation_failed');
+  assert.equal(unlocked.content[0].text.split('\n\n')[0], 'Window mapping failed');
+});
+test('status and list_apps report session lock without starting the engine', async t => {
+  const responses = { sessionStatus: { sessionLocked: true }, listApplications: { sessionLocked: true, stdout: '[]' } };
+  const { broker } = await engineFixture(t, null, responses);
+  const host = new Host({ broker });
+  const client = { authenticated: true };
+  const status = () => host.handle(client, { v: VERSION, method: 'status' });
+  assert.equal((await status()).session_locked, true);
+  const list = await host.call(client, { name: 'use_list_apps' });
+  assert.deepEqual(JSON.parse(list.content[0].text), { applications: [], session_locked: true });
+  responses.sessionStatus.sessionLocked = false;
+  assert.equal((await status()).session_locked, false);
+  responses.sessionStatus = { success: false };
+  assert.equal((await status()).session_locked, null);
+  assert.equal(broker.child, undefined);
+});
 const window = (windowID, zIndex, role = 'AXWindow', subrole) => ({ windowID, zIndex, frame: { x: 0, y: 0, w: 100, h: 100 },
   tree: { id: `w${windowID}`, role, ...(subrole ? { subrole } : {}), frame: { x: 0, y: 0, w: 100, h: 100 }, children: [] } });
 const indicator = (windowID, zIndex) => ({ windowID, zIndex, frame: { x: 6, y: 6, w: 66, h: 20 },

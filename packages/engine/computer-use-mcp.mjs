@@ -181,7 +181,10 @@ async function captureAirpointObservation(appTarget, windowTitle, windowID, expe
       { timeoutMs: 30_000, pollMs: 25 },
     );
     if (response.error || response.success !== true || typeof response.stdout !== "string") {
-      throw new Error(response.error || "The signed helper could not observe the target application.");
+      const error = new Error(response.error || "The signed helper could not observe the target application.");
+      // Keep existing phase-specific MCP codes for other native failures.
+      if (response.errorCode === "session_locked") error.observationCode = response.errorCode;
+      throw error;
     }
     let raw;
     try {
@@ -271,7 +274,7 @@ async function runAirpointAction(action, index) {
     } catch (error) {
       return {
         ...audit, status: "completed", target, behavior: "open_in_background",
-        observation_error: { code: "post_launch_observation_failed", message: error?.message ?? String(error) },
+        observation_error: { code: error?.observationCode ?? "post_launch_observation_failed", message: error?.message ?? String(error) },
       };
     }
     return { ...audit, status: "completed", target, behavior: "open_in_background" };
@@ -439,7 +442,7 @@ async function reportAirpointObservation(message, args) {
     });
   } catch (error) {
     deliveredModel = undefined;
-    toolError(message.id, "computer_use_observation_failed", error?.message ?? String(error), "use");
+    toolError(message.id, error?.observationCode ?? "computer_use_observation_failed", error?.message ?? String(error), "use");
   }
 }
 
@@ -519,7 +522,7 @@ async function reportAirpointActionBatch(message, args) {
             actionResult.observed_changes.captured_at = latestAirpointObservation.model.captured_at;
           } catch (error) {
             await attachInputDelivery(actionResult).catch(()=>{});
-            throw Object.assign(error, { code: "post_action_observation_failed", actionResult, snapshotError: true });
+            throw Object.assign(error, { code: error.observationCode ?? "post_action_observation_failed", actionResult, snapshotError: true });
           }
           return actionResult;
         });

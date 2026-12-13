@@ -6,6 +6,14 @@ import Foundation
 private func nativeAXWindowID(_ element: AXUIElement, _ id: inout CGWindowID) -> AXError
 
 enum NativeWindowIdentity {
+    static func mappingFailure(visibleWindows: Int, axRoots: Int, axWindowsCode: AXError,
+                               sessionLocked: Bool?) -> NativeInteractionFailure {
+        if sessionLocked == true {
+            return NativeInteractionFailure(code: "session_locked", message: "The Mac is locked. Windows cannot be read until the Mac is unlocked.")
+        }
+        return NativeInteractionFailure(code: "window_mapping_failed", message: "Window mapping failed: \(visibleWindows) visible Window Server candidates, \(axRoots) AX roots, no validated matches (AXWindows code \(axWindowsCode.rawValue)).")
+    }
+
     static func read(_ element: AXUIElement) -> CGWindowID? {
         var id: CGWindowID = 0
         return nativeAXWindowID(element, &id) == .success && id != 0 ? id : nil

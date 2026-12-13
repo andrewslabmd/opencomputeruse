@@ -159,7 +159,7 @@ function backgroundActionBatchTool() {
 function listAppsTool() {
   return {
     name: "use_list_apps",
-    description: "List running applications that have a user interface, with name, bundle_id, pid, whether each is the frontmost app or hidden, and its windows {window_id, title, on_screen}. Read-only: it activates nothing and does not start or take over a workflow. Use a name, bundle_id or PID:<pid> as use_observe's app_target, and a window_id to observe that window.",
+    description: "List running applications that have a user interface, with name, bundle_id, pid, whether each is the frontmost app or hidden, and its windows {window_id, title, on_screen}. If session_locked is true, wait until the Mac is unlocked to observe windows. This read-only call activates nothing and does not start or take over a workflow. Use a name, bundle_id or PID:<pid> as use_observe's app_target, and a window_id to observe that window.",
     inputSchema: {
       type: "object",
       additionalProperties: false,

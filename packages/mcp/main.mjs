@@ -16,7 +16,7 @@ const connect = () => client.ensure();
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 const extraTools = [
   { name: 'computer_use_release', description: 'Release this completed workflow so another agent can work in its app. Other agents can already work in other apps meanwhile. Observe again before a new workflow.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
-  { name: 'computer_use_status', description: 'Read host activity and connection status.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'computer_use_status', description: 'Read host activity, connection status and whether the Mac is locked (session_locked, null if unknown).', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
 ];
 async function handle(message) {
   if (message.method === 'notifications/cancelled') { if (client.connected) await client.request('cancel').catch(() => {}); return; }

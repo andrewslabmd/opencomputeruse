@@ -46,13 +46,23 @@ export class Broker {
     if (!result.success) throw failure('permission_status_failed', result.error || 'Cannot read native permissions');
     return JSON.parse(result.stdout);
   }
+  // Keep host status available even if the helper is down.
+  async sessionLocked() {
+    const directory = this.env.OCU_COMPUTER_USE_HELPER_COMMAND_DIRECTORY;
+    if (!directory) return null;
+    try {
+      const result = await requestComputerUseHelper(directory, 'sessionStatus', {}, { timeoutMs: 1000 });
+      return result.success ? result.sessionLocked ?? null : null;
+    } catch { return null; }
+  }
   // Read-only and answered by the helper directly: no engine, observation or workflow.
   async listApplications() {
     const directory = this.env.OCU_COMPUTER_USE_HELPER_COMMAND_DIRECTORY;
     if (!directory) throw failure('helper_unavailable', 'The native helper is unavailable');
     const result = await requestComputerUseHelper(directory, 'listApplications', {}, { timeoutMs: 10_000 });
     if (!result.success) throw failure('application_list_failed', result.error || 'Cannot list running applications');
-    return { content: [{ type: 'text', text: JSON.stringify({ applications: JSON.parse(result.stdout) }) }], _meta: { code: 'computer_use_applications', surface: 'use' } };
+    const listing = { applications: JSON.parse(result.stdout), session_locked: result.sessionLocked ?? null };
+    return { content: [{ type: 'text', text: JSON.stringify(listing) }], _meta: { code: 'computer_use_applications', surface: 'use' } };
   }
   // Read-only: the running process an app target names, or null.
   async resolveApplication(target) {
