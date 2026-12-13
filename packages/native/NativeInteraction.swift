@@ -193,7 +193,7 @@ protocol NativeInteractionAccess {
     func read(_ id: String, _ attribute: String) throws -> CFTypeRef?
     func ownsKeyboardFocus(_ id: String) throws -> Bool
     func inputText(_ id: String, _ text: String) throws -> String
-    /// Window-bound, process-directed left-button input to the receiver's window.
+    /// Window-bound, process-directed pointer input to the receiver's window.
     func pointerGesture(_ id: String, _ gesture: NativePointerGesture) throws -> String
     /// Escape bound to the exact live tracking menu, with a delivery receipt.
     func cancelMenu(_ id: String) throws -> String
@@ -314,6 +314,58 @@ struct NativeInteractionAction {
     var atPoint: Bool = false
     var pointerAtPoint: Bool {
         atPoint && (kind == "long_press" || (["click", "drag"].contains(kind) && (pointer || clickCount > 1 || !modifiers.isEmpty)))
+    }
+}
+
+private enum NativeScrollTarget {
+    case control(NativeInteractionNode, bar: NativeInteractionNode?, page: String?)
+    case wheel(CGPoint)
+
+    // The path starts at the exact element or refined point hit. A viewport
+    // owns its pages and scrollbar, but arbitrary content inside it can have
+    // its own scrolling that AX doesn't expose. Leave that routing to the app.
+    static func resolve(_ chain: [NativeInteractionNode], action: NativeInteractionAction, vertical: Bool,
+                        names: [String], access: any NativeInteractionAccess) throws -> Self {
+        let viewportPart = ["AXPage", "AXScrollBar"].contains(chain[0].role)
+        for node in chain {
+            if node.role == "AXScrollArea" && node.id != chain[0].id && !viewportPart { break }
+            if let bar = try access.scrollBar(node, vertical: vertical), try access.canWrite(bar.id, "AXValue") {
+                return .control(node, bar: bar, page: nil)
+            }
+            let page = try pageAction(node, names: names, access: access)
+            if page != nil { return .control(node, bar: nil, page: page) }
+        }
+        return .wheel(try wheelPoint(chain, action: action))
+    }
+
+    static func pageAction(_ node: NativeInteractionNode, names: [String], access: any NativeInteractionAccess) throws -> String? {
+        let advertised = try access.actionNames(node.id)
+        if let name = names.first(where: advertised.contains) { return name }
+        // Standard scroll areas can implement the native page operation
+        // without listing it. Never probe arbitrary content by performing it.
+        return node.role == "AXScrollArea" ? names.first : nil
+    }
+
+    // The centre of a tall element can be thousands of points outside the
+    // window. Anchor the wheel in its exposed content inside the viewport.
+    private static func wheelPoint(_ chain: [NativeInteractionNode], action: NativeInteractionAction) throws -> CGPoint {
+        if action.atPoint { return action.point }
+        let target = chain[0]
+        var visible = target.frame ?? .infinite
+        for node in chain.dropFirst() {
+            if node.role == "AXScrollArea" || node.role == "AXWindow", let frame = node.frame {
+                visible = visible.intersection(frame)
+            }
+            if NativeSnapshotViewport.independent.contains(node.role) { break }
+        }
+        if visible.contains(action.point) { return action.point }
+        guard !visible.isEmpty else {
+            throw NativeInteractionFailure(code: "target_offscreen", message: "The scroll target is outside the visible viewport.")
+        }
+        let content = target.children.lazy.filter { !$0.offscreen }.compactMap(\.frame)
+            .map { visible.intersection($0) }.first { !$0.isEmpty }
+        let anchor = content ?? visible
+        return CGPoint(x: anchor.midX, y: anchor.midY)
     }
 }
 
@@ -765,31 +817,30 @@ struct NativeInteractionExecutor {
             if action.kind == "scroll" {
                 let names: [String: [String]] = ["up": ["AXScrollUpByPage", "AXPageUp"], "down": ["AXScrollDownByPage", "AXPageDown"], "left": ["AXScrollLeftByPage", "AXPageLeft"], "right": ["AXScrollRightByPage", "AXPageRight"]]
                 guard let actions = names[action.direction] else { return try supportedFailure("invalid_scroll", "Unknown scroll direction.") }
-                // Resolve the owning scroller, not every object under the point.
-                guard let node = chain.first(where: { $0.role == "AXScrollArea" })
-                    ?? chain.first(where: { ["AXList", "AXTable", "AXOutline"].contains($0.role) }) else {
-                    return try supportedFailure("scroll_control_unavailable", "No scroll container was found at the requested point.")
+                let vertical = ["up", "down"].contains(action.direction)
+                let forward = ["down", "right"].contains(action.direction)
+                let node: NativeInteractionNode, linkedBar: NativeInteractionNode?, pageAction: String?
+                switch try NativeScrollTarget.resolve(chain, action: action, vertical: vertical, names: actions, access: access) {
+                case .wheel(let point):
+                    let wheel = NativeWheelScroll(vertical: vertical, lines: forward ? -action.amount : action.amount)
+                    return try pointerGesture(chain[0], .init(points: [point], wheel: wheel))
+                case .control(let owner, let bar, let page):
+                    (node, linkedBar, pageAction) = (owner, bar, page)
                 }
                 func scrollPages() throws -> Bool {
-                    for name in actions {
-                        if try perform(node, name, behavior: "scroll") {
-                            if result.status == "completed" {
-                                for _ in 1..<max(1, Int(ceil(Double(action.amount) / 3))) {
-                                    guard try perform(node, name, behavior: "scroll") else {
-                                        throw NativeInteractionFailure(code: "scroll_incomplete", message: "A later scroll page was rejected; earlier pages may have completed.")
-                                    }
-                                    if result.status == "pending" { break }
-                                }
-                            }
-                            return true
+                    guard let name = try pageAction ?? NativeScrollTarget.pageAction(node, names: actions, access: access) else { return false }
+                    for page in 0..<max(1, Int(ceil(Double(action.amount) / 3))) {
+                        if try !perform(node, name, behavior: "scroll") {
+                            if page == 0 { return false }
+                            throw NativeInteractionFailure(code: "scroll_incomplete", message: "A later scroll page was rejected; earlier pages may have completed.")
                         }
+                        if result.status == "pending" { break }
                     }
-                    return false
+                    return true
                 }
                 // Prefer its explicitly associated, retained scrollbar. This is
                 // an ownership link, never a search for an off-point sibling.
-                if let bar = try access.scrollBar(node, vertical: ["up", "down"].contains(action.direction)),
-                   try access.canWrite(bar.id, "AXValue") {
+                if let bar = linkedBar {
                     try access.validateRelated(bar, owner: node)
                     if (try access.read(bar.id, "AXEnabled") as? NSNumber)?.boolValue == false {
                         throw NativeInteractionFailure(code: "target_disabled", message: "The scroll control is disabled.")
@@ -804,8 +855,7 @@ struct NativeInteractionExecutor {
                         if try scrollPages() { return result }
                         return try supportedFailure("scroll_range_unavailable", "The scroll control has no usable numeric range.")
                     }
-                    let sign = ["down", "right"].contains(action.direction) ? 1.0 : -1.0
-                    let vertical = ["up", "down"].contains(action.direction)
+                    let sign = forward ? 1.0 : -1.0
                     let viewport = node.frame.map { vertical ? $0.height : $0.width } ?? 0
                     let content = node.children.filter { $0.role != "AXScrollBar" }.compactMap { $0.frame.map { vertical ? $0.height : $0.width } }.max() ?? 0
                     let thumb = bar.children.first(where: { $0.role == "AXValueIndicator" })?.frame.map { vertical ? $0.height : $0.width } ?? 0

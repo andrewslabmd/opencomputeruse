@@ -64,10 +64,10 @@ test('window-bound pointer clicks are confirmed against the fresh window, includ
   const closed={...nativeActionAudit(bubble,native)};confirmWebPress(closed,before);assert.equal(closed.status,'sent');
 });
 
-test('pointer drags, long presses and surface keystrokes are dispatch receipts confirmed against the fresh window',()=>{
+test('wheel scrolls, pointer drags, long presses and surface keystrokes are dispatch receipts confirmed against the fresh window',()=>{
   const raw=extra=>({app:{name:'App',pid:42},capturedAt:1,nodeCount:2,surface:{frame:{x:0,y:0,w:100,h:100},windows:[{windowID:3,frame:{x:0,y:0,w:100,h:100},tree:{id:'win',role:'AXWindow',children:[{id:'screen',role:'AXGroup',frame:{x:0,y:0,w:50,h:50}},...extra]}}]}});
   const before=normalizeAirpointSnapshot(raw([]));
-  for(const [behavior,kind,name,code] of [['pointer_drag','pointer','LeftDrag','pointer_effect_unobserved'],['pointer_long_press','pointer','LeftLongPress','pointer_effect_unobserved'],['keyboard_text','keyboard','KeyboardText','keyboard_effect_unobserved']]){
+  for(const [behavior,kind,name,code] of [['pointer_scroll','pointer','ScrollWheel','pointer_effect_unobserved'],['pointer_drag','pointer','LeftDrag','pointer_effect_unobserved'],['pointer_long_press','pointer','LeftLongPress','pointer_effect_unobserved'],['keyboard_text','keyboard','KeyboardText','keyboard_effect_unobserved']]){
     const native={status:'sent',behavior,element_id:'screen',operations:[{receiver_id:'screen',kind,name,outcome:'dispatched'}],input_trace_ids:['t']};
     const silent={...nativeActionAudit(before,native)};confirmWebPress(silent,before);
     assert.equal(silent.status,'unconfirmed',behavior);assert.equal(silent.code,code);assert.equal(silent.effect,`${behavior}_no_observed_change`);assert.ok(batchStops(silent));

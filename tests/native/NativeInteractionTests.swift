@@ -1,4 +1,5 @@
 import XCTest
+import AppKit
 import ApplicationServices
 @testable import ComputerUseHelper
 
@@ -658,6 +659,81 @@ final class NativeInteractionTests: XCTestCase {
         let access = FakeNativeAccess(); access.values["slider:AXMinValue"] = NSNumber(value: 0); access.values["slider:AXMaxValue"] = NSNumber(value: 100); access.errors["slider:AXValue"] = .success
         let result = try NativeInteractionExecutor(access: access).execute(.init(kind: "drag", point: point, destination: CGPoint(x: 1000, y: 5)), chain: [node("slider", "AXSlider", CGRect(x: 0, y: 0, width: 100, height: 10))])
         XCTAssertEqual(result.behavior, "adjust"); XCTAssertEqual(access.values["slider:AXValue"] as? NSNumber, NSNumber(value: 100))
+    }
+    func testNestedScrollKeepsTheHitWhenOnlyTheOuterViewportExposesScrolling() throws {
+        let option = node("option", "AXStaticText", CGRect(x: 40, y: 80, width: 240, height: 20))
+        let list = node("list", "AXGroup", CGRect(x: 40, y: 80, width: 240, height: 8785), children: [option])
+        let viewport = CGRect(x: 0, y: 0, width: 600, height: 500)
+        let page = node("page", "AXScrollArea", viewport, children: [list])
+        let root = node("window", "AXWindow", viewport, children: [page])
+        let hit = CGPoint(x: 52, y: 87)
+        for id in ["option", "list", nil] {
+            let access = FakeNativeAccess()
+            access.errors["page:AXScrollDownByPage"] = .success
+            let chain = try id.map { try NativePointResolver.elementChain(root: root, elementID: $0) }
+                ?? NativePointResolver.chain(root: root, nativeHitIDs: ["list", "page"], point: hit)
+            let frame = try XCTUnwrap(chain.first?.frame)
+            let location = id == nil ? hit : CGPoint(x: frame.midX, y: frame.midY)
+            let result = try NativeInteractionExecutor(access: access).execute(
+                .init(kind: "scroll", point: location, amount: 20, atPoint: id == nil), chain: chain)
+            XCTAssertEqual(access.calls, [])
+            XCTAssertEqual(result.element_id, id ?? "option")
+            XCTAssertEqual(result.behavior, "pointer_scroll")
+            XCTAssertEqual(result.status, "sent")
+            XCTAssertEqual(result.input_trace_ids, ["fake-pointer-trace"])
+            XCTAssertEqual(access.gestures.count, 1)
+            XCTAssertEqual(access.gestures.first?.wheel, NativeWheelScroll(vertical: true, lines: -20))
+            let point = try XCTUnwrap(access.gestures.first?.points.first)
+            XCTAssertTrue(option.frame!.contains(point))
+            if id == nil { XCTAssertEqual(point, hit) }
+        }
+    }
+    func testWheelScrollBindsWindowLocationAndSignedAxisWithoutButtonEvents() throws {
+        let location = CGPoint(x: 22, y: 65)
+        for (direction, dx, dy) in [("down", 0, -3), ("up", 0, 3), ("left", 3, 0), ("right", -3, 0)] {
+            let access = FakeNativeAccess()
+            _ = try NativeInteractionExecutor(access: access).execute(
+                .init(kind: "scroll", point: point, direction: direction, atPoint: true), chain: [node("custom", "AXCustom")])
+            let wheel = try XCTUnwrap(access.gestures.first?.wheel)
+            let event = try wheel.event(at: location, window: 7)
+            XCTAssertEqual(event.type, .scrollWheel)
+            XCTAssertTrue(NativeInputPlan.observedTypes.contains(event.type))
+            XCTAssertFalse(NativeInputPlan.presses(event))
+            let received = try XCTUnwrap(NSEvent(cgEvent: event))
+            XCTAssertEqual(received.windowNumber, 7)
+            XCTAssertEqual(received.locationInWindow, location)
+            XCTAssertEqual(received.scrollingDeltaX, CGFloat(dx))
+            XCTAssertEqual(received.scrollingDeltaY, CGFloat(dy))
+        }
+    }
+    func testNestedScrollUsesNearestAdvertisedDirectionalActionRegardlessOfRole() throws {
+        for role in ["AXGroup", "AXList", "AXCustom"] {
+            let access = FakeNativeAccess()
+            access.declared["inner"] = .init(id: "inner", actions: ["AXPageDown"], writableAttributes: [])
+            access.errors["inner:AXPageDown"] = .success
+            let chain = [node("text", "AXStaticText"), node("inner", role), node("outer", "AXScrollArea")]
+            let result = try NativeInteractionExecutor(access: access).execute(.init(kind: "scroll", point: point), chain: chain)
+            XCTAssertEqual(result.element_id, "inner")
+            XCTAssertEqual(access.calls, ["inner:AXPageDown"])
+            XCTAssertTrue(access.gestures.isEmpty)
+        }
+    }
+    func testNestedScrollUsesInnerLinkedBarWithoutTouchingOuterArea() throws {
+        let access = FakeNativeAccess()
+        let bar = node("bar", "AXScrollBar")
+        access.bars["inner"] = bar
+        access.actionReadFailures.insert("inner") // A linked bar needs no action enumeration.
+        access.values["bar:AXValue"] = NSNumber(value: 0)
+        access.values["bar:AXMinValue"] = NSNumber(value: 0)
+        access.values["bar:AXMaxValue"] = NSNumber(value: 1)
+        access.errors["bar:AXValue"] = .success
+        let content = node("content", "AXStaticText", CGRect(x: 0, y: 0, width: 100, height: 400))
+        let inner = node("inner", "AXGroup", children: [content, bar])
+        let result = try NativeInteractionExecutor(access: access).execute(.init(kind: "scroll", point: point),
+            chain: [content, inner, node("outer", "AXScrollArea")])
+        XCTAssertEqual(result.element_id, "inner")
+        XCTAssertEqual(access.calls, ["bar:AXValue"])
+        XCTAssertTrue(access.gestures.isEmpty)
     }
     func testScrollStopsIfLaterPageIsPending() throws {
         let access = FakeNativeAccess(); access.pending = true

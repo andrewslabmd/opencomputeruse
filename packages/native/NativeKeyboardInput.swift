@@ -13,7 +13,7 @@ struct NativeInputPlan {
 
     static let downTypes: Set<CGEventType> = [.keyDown, .leftMouseDown, .rightMouseDown]
     static let upTypes: Set<CGEventType> = [.keyUp, .leftMouseUp, .rightMouseUp]
-    static let observedTypes: Set<CGEventType> = downTypes.union(upTypes).union([.leftMouseDragged, .flagsChanged])
+    static let observedTypes: Set<CGEventType> = downTypes.union(upTypes).union([.leftMouseDragged, .flagsChanged, .scrollWheel])
 
     /// Whether an event presses a key, button or modifier that a later event releases.
     static func presses(_ event: CGEvent) -> Bool {
@@ -311,7 +311,7 @@ final class NativeKeyboardInput: @unchecked Sendable {
                     try validate()
                 }
                 guard try NativeProcessIdentity.read(pid)==identity else{throw NativeInteractionFailure(code:"native_target_changed",message:"The input target process changed before dispatch.")}
-                if NativeInputPlan.downTypes.contains(event.type) {
+                if NativeInputPlan.downTypes.contains(event.type) || event.type == .scrollWheel {
                     try validate()
                     let currentForeground = NativeAppTarget.frontmostPID()
                     if let currentForeground { try watch(currentForeground); ledger.watching(id, pid: currentForeground) }
