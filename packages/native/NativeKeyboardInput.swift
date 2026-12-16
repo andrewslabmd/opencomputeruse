@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import ApplicationServices
 import Foundation
 
@@ -287,8 +288,26 @@ final class NativeKeyboardInput: @unchecked Sendable {
     private var journal:URL?
     private let journalQueue=DispatchQueue(label:"OpenComputerUse input-audit journal")
     func configureJournal(_ url:URL){journal=url}
+
+    // A PID tap can stay enabled with both key bits present while Secure Event
+    // Input suppresses every key callback. Posting can still reach the app.
+    static func checkAccess(types: some Sequence<CGEventType>, canPost: Bool, secureInput: Bool) throws {
+        guard canPost else {
+            throw NativeInteractionFailure(code: "input_permission_required", message: "macOS event-posting permission is unavailable. No input was sent.")
+        }
+        try checkObservation(types: types, secureInput: secureInput)
+    }
+
+    private static func checkObservation(types: some Sequence<CGEventType>, secureInput: Bool) throws {
+        if secureInput && types.contains(where: { $0 == .keyDown || $0 == .flagsChanged }) {
+            throw NativeInteractionFailure(code: "secure_input_enabled",
+                message: "macOS Secure Event Input prevents checking keyboard delivery. Keyboard dispatch stopped. Unlock the Mac or leave the secure field before continuing.")
+        }
+    }
+
     func send(_ plan:NativeInputPlan,pid:pid_t,window:CGWindowID?,receiver:String?,validate:() throws -> Void) throws -> String {
-        guard CGPreflightPostEventAccess() else{throw NativeInteractionFailure(code:"input_permission_required",message:"macOS event-posting permission is unavailable. No input was sent.")}
+        try Self.checkAccess(types: plan.events.lazy.map { $0.type },
+                             canPost: CGPreflightPostEventAccess(), secureInput: IsSecureEventInputEnabled())
         let foreground=NativeAppTarget.frontmostPID()
         guard let identity=try NativeProcessIdentity.read(pid) else{throw NativeInteractionFailure(code:"native_target_changed",message:"The input target exited.")}
         for watched in Set([pid]+(foreground.map{[$0]} ?? [])) {try watch(watched)}
@@ -319,6 +338,11 @@ final class NativeKeyboardInput: @unchecked Sendable {
                     // afterward; foreground status itself does not grant or deny.
                     try record(id, stage: "ready")
                     try validate()
+                }
+                // Observer setup and paced typing can span a change in secure
+                // input. Always allow releases, including cancellation cleanup.
+                if event.type == .keyDown || (event.type == .flagsChanged && NativeInputPlan.presses(event)) {
+                    try Self.checkObservation(types: [event.type], secureInput: IsSecureEventInputEnabled())
                 }
                 // Timed sequences carry the time they are posted, so receivers
                 // that measure holds and swipe velocity see the real timing.
@@ -358,7 +382,11 @@ final class NativeKeyboardInput: @unchecked Sendable {
         defer{stopObservers()}
         let foreground=NativeAppTarget.frontmostPID()
         for watched in Set([pid]+(foreground.map{[$0]} ?? [])){try watch(watched)}
-        var result: [String: Any] = ["observer_available": true, "watched_pids": observers.keys.sorted(), "input_posted": false]
+        let secureInput = IsSecureEventInputEnabled()
+        var result: [String: Any] = [
+            "observer_available": !secureInput, "secure_input_enabled": secureInput,
+            "watched_pids": observers.keys.sorted(), "input_posted": false
+        ]
         if let foreground { result["foreground_pid"] = foreground }
         return result
     }

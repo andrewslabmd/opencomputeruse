@@ -4,6 +4,20 @@ import ApplicationServices
 @testable import ComputerUseHelper
 
 final class NativeKeyboardInputTests:XCTestCase{
+    func testSecureInputPreventsUnauditableKeyDispatchOnly() throws {
+        for types: [CGEventType] in [[.keyDown, .keyUp], [.flagsChanged, .keyDown, .keyUp, .flagsChanged]] {
+            XCTAssertThrowsError(try NativeKeyboardInput.checkAccess(types: types, canPost: true, secureInput: true)) {
+                XCTAssertEqual(($0 as? NativeInteractionFailure)?.code, "secure_input_enabled")
+            }
+            try NativeKeyboardInput.checkAccess(types: types, canPost: true, secureInput: false)
+        }
+        try NativeKeyboardInput.checkAccess(types: [CGEventType.leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel],
+                                            canPost: true, secureInput: true)
+        XCTAssertThrowsError(try NativeKeyboardInput.checkAccess(types: [CGEventType.keyDown], canPost: false, secureInput: true)) {
+            XCTAssertEqual(($0 as? NativeInteractionFailure)?.code, "input_permission_required")
+        }
+    }
+
     func testKeyboardReceiverRejectsAnotherControlEvenInsideTheSameObservedWindow()throws{
         let expected=NativeKeyboardReceiver(windowID:7,focusedElement:"document-editor")
         try expected.validate(.init(windowID:7,focusedElement:"document-editor"),equal:==)
