@@ -4,17 +4,23 @@ import ApplicationServices
 @testable import ComputerUseHelper
 
 final class NativeKeyboardInputTests:XCTestCase{
-    func testSecureInputPreventsUnauditableKeyDispatchOnly() throws {
-        for types: [CGEventType] in [[.keyDown, .keyUp], [.flagsChanged, .keyDown, .keyUp, .flagsChanged]] {
-            XCTAssertThrowsError(try NativeKeyboardInput.checkAccess(types: types, canPost: true, secureInput: true)) {
-                XCTAssertEqual(($0 as? NativeInteractionFailure)?.code, "secure_input_enabled")
-            }
-            try NativeKeyboardInput.checkAccess(types: types, canPost: true, secureInput: false)
-        }
-        try NativeKeyboardInput.checkAccess(types: [CGEventType.leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel],
-                                            canPost: true, secureInput: true)
-        XCTAssertThrowsError(try NativeKeyboardInput.checkAccess(types: [CGEventType.keyDown], canPost: false, secureInput: true)) {
-            XCTAssertEqual(($0 as? NativeInteractionFailure)?.code, "input_permission_required")
+    func testSecureInputExplainsOnlyUnobservedKeyboardReceipts() throws {
+        let ledger = NativeInputLedger()
+        for plan in try [NativeInputPlan.literal("a"), .shortcut(["Down"]), .keystrokes("A")] {
+            let (tag, id) = try ledger.begin(target: 42, window: nil, receiver: nil, plan: plan, foreground: 43)
+            ledger.posted(id)
+            XCTAssertNil(ledger.receipt(id, foreground: 43)?.reason)
+            ledger.posted(id, secureInput: .init(pid: 77, process: "Terminal"))
+            let missing = try XCTUnwrap(ledger.receipt(id, foreground: 43))
+            XCTAssertEqual(missing.reason, "keyboard_effect_unobservable_secure_input")
+            XCTAssertEqual(missing.secure_input_pid, 77)
+            XCTAssertEqual(missing.secure_input_process, "Terminal")
+            XCTAssertFalse(missing.target_delivery_observed)
+            ledger.observe(tag: tag, deliveredTo: 42)
+            let observed = try XCTUnwrap(ledger.receipt(id, foreground: 43))
+            XCTAssertNil(observed.reason)
+            XCTAssertNil(observed.secure_input_pid)
+            XCTAssertNil(observed.secure_input_process)
         }
     }
 

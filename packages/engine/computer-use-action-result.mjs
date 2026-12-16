@@ -29,7 +29,14 @@ export function applyInputDelivery(result, receipts) {
       result.input_trace_ids.some(id => !receipts.some(r => r.trace_id === id)) ||
       receipts.some(r => !r.observer_available || !r.received_pids.includes(r.target_pid))) {
     // Never hide an actual dispatch failure behind missing observation.
-    if (result.status !== 'failed') { result.status = 'unconfirmed'; result.code = 'input_delivery_unconfirmed'; }
+    if (result.status !== 'failed') {
+      const secure = receipts.find(r => r.reason === 'keyboard_effect_unobservable_secure_input' &&
+        result.input_trace_ids.includes(r.trace_id) && !r.received_pids.includes(r.target_pid));
+      result.status = 'unconfirmed';
+      result.code = secure?.reason ?? 'input_delivery_unconfirmed';
+      if (secure?.secure_input_pid != null) result.secure_input_pid = secure.secure_input_pid;
+      if (secure?.secure_input_process) result.secure_input_process = secure.secure_input_process;
+    }
   }
   // Foreground activity neither authorizes another receiver nor cancels the
   // retained one. Describe observer coverage without stopping unrelated work.

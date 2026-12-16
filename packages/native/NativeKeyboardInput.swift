@@ -178,6 +178,21 @@ struct NativeInputPlan {
     ]
 }
 
+struct SecureInputHolder {
+    let pid: pid_t?
+    let process: String?
+
+    static func current() -> Self {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        guard let pid = session?["kCGSSessionSecureInputPID"] as? pid_t, pid > 0 else {
+            return Self(pid: nil, process: nil)
+        }
+        var name = [CChar](repeating: 0, count: 1024)
+        let length = proc_name(pid, &name, UInt32(name.count))
+        return Self(pid: pid, process: length > 0 ? String(cString: name) : nil)
+    }
+}
+
 struct NativeInputDelivery: Encodable {
     let trace_id: String
     let target_pid: pid_t
@@ -194,6 +209,9 @@ struct NativeInputDelivery: Encodable {
     var received_event_count = 0
     var posted_event_count = 0
     var observer_available = true
+    var reason: String?
+    var secure_input_pid: pid_t?
+    var secure_input_process: String?
     var violation = false
     var target_delivery_observed: Bool { received_pids.contains(target_pid) }
 }
@@ -228,7 +246,16 @@ final class NativeInputLedger: @unchecked Sendable {
         if pid != record.target_pid {record.violation=true;isolationFailure=true}
         records[tag]=record
     }
-    func posted(_ id: String) { lock.lock();defer{lock.unlock()};if let tag=tags[id]{records[tag]?.posted_event_count += 1} }
+    func posted(_ id: String, secureInput: SecureInputHolder? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        guard let tag = tags[id] else { return }
+        records[tag]?.posted_event_count += 1
+        if let secureInput {
+            records[tag]?.reason = "keyboard_effect_unobservable_secure_input"
+            records[tag]?.secure_input_pid = secureInput.pid
+            records[tag]?.secure_input_process = secureInput.process
+        }
+    }
     func watching(_ id: String, pid: pid_t) {
         lock.lock(); defer { lock.unlock() }
         guard let tag = tags[id], var record = records[tag], !record.watched_pids.contains(pid) else { return }
@@ -239,7 +266,13 @@ final class NativeInputLedger: @unchecked Sendable {
     func observerLost(pid: pid_t) {lock.lock();defer{lock.unlock()};for tag in order where records[tag]?.watched_pids.contains(pid)==true{records[tag]?.observer_available=false}}
     func receipt(_ id: String, foreground: pid_t?) -> NativeInputDelivery? {
         lock.lock();defer{lock.unlock()};guard let tag=tags[id],var r=records[tag] else{return nil}
-        r.foreground_pid_after=foreground;records[tag]=r;return r
+        r.foreground_pid_after = foreground
+        if r.target_delivery_observed || r.violation {
+            r.reason = nil
+            r.secure_input_pid = nil
+            r.secure_input_process = nil
+        }
+        return r
     }
 }
 
@@ -289,25 +322,8 @@ final class NativeKeyboardInput: @unchecked Sendable {
     private let journalQueue=DispatchQueue(label:"OpenComputerUse input-audit journal")
     func configureJournal(_ url:URL){journal=url}
 
-    // A PID tap can stay enabled with both key bits present while Secure Event
-    // Input suppresses every key callback. Posting can still reach the app.
-    static func checkAccess(types: some Sequence<CGEventType>, canPost: Bool, secureInput: Bool) throws {
-        guard canPost else {
-            throw NativeInteractionFailure(code: "input_permission_required", message: "macOS event-posting permission is unavailable. No input was sent.")
-        }
-        try checkObservation(types: types, secureInput: secureInput)
-    }
-
-    private static func checkObservation(types: some Sequence<CGEventType>, secureInput: Bool) throws {
-        if secureInput && types.contains(where: { $0 == .keyDown || $0 == .flagsChanged }) {
-            throw NativeInteractionFailure(code: "secure_input_enabled",
-                message: "macOS Secure Event Input prevents checking keyboard delivery. Keyboard dispatch stopped. Unlock the Mac or leave the secure field before continuing.")
-        }
-    }
-
     func send(_ plan:NativeInputPlan,pid:pid_t,window:CGWindowID?,receiver:String?,validate:() throws -> Void) throws -> String {
-        try Self.checkAccess(types: plan.events.lazy.map { $0.type },
-                             canPost: CGPreflightPostEventAccess(), secureInput: IsSecureEventInputEnabled())
+        guard CGPreflightPostEventAccess() else{throw NativeInteractionFailure(code:"input_permission_required",message:"macOS event-posting permission is unavailable. No input was sent.")}
         let foreground=NativeAppTarget.frontmostPID()
         guard let identity=try NativeProcessIdentity.read(pid) else{throw NativeInteractionFailure(code:"native_target_changed",message:"The input target exited.")}
         for watched in Set([pid]+(foreground.map{[$0]} ?? [])) {try watch(watched)}
@@ -319,6 +335,16 @@ final class NativeKeyboardInput: @unchecked Sendable {
         try record(id,stage:"prepared")
         let releases=plan.releases
         var posted=Set<Int>()
+        // Sample during posting. Secure input may end before the post-action capture.
+        var secureInput: SecureInputHolder?
+        func post(_ event: CGEvent) {
+            if secureInput == nil, [.keyDown, .keyUp, .flagsChanged].contains(event.type),
+               IsSecureEventInputEnabled() {
+                secureInput = .current()
+            }
+            event.postToPid(pid)
+            ledger.posted(id, secureInput: secureInput)
+        }
         do{
             for(index,event)in plan.events.enumerated() {
                 if index<plan.delays.count,plan.delays[index]>0 {
@@ -339,15 +365,10 @@ final class NativeKeyboardInput: @unchecked Sendable {
                     try record(id, stage: "ready")
                     try validate()
                 }
-                // Observer setup and paced typing can span a change in secure
-                // input. Always allow releases, including cancellation cleanup.
-                if event.type == .keyDown || (event.type == .flagsChanged && NativeInputPlan.presses(event)) {
-                    try Self.checkObservation(types: [event.type], secureInput: IsSecureEventInputEnabled())
-                }
                 // Timed sequences carry the time they are posted, so receivers
                 // that measure holds and swipe velocity see the real timing.
                 if !plan.delays.isEmpty,let now=CGEvent(source:nil)?.timestamp{event.timestamp=now}
-                event.postToPid(pid);ledger.posted(id);posted.insert(index)
+                post(event);posted.insert(index)
             }
         }catch{
             if (try? NativeProcessIdentity.read(pid))==identity {
@@ -359,7 +380,7 @@ final class NativeKeyboardInput: @unchecked Sendable {
                     let event=plan.events[release]
                     if [.leftMouseUp,.rightMouseUp].contains(event.type),let last{event.location=last.location}
                     if !plan.delays.isEmpty,let now=CGEvent(source:nil)?.timestamp{event.timestamp=now}
-                    event.postToPid(pid);ledger.posted(id)
+                    post(event)
                 }
             }
             try? record(id,stage:"dispatch_error")
