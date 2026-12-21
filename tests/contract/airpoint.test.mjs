@@ -530,3 +530,65 @@ test('menu cancellation requires fresh dismissal, including when the provider re
     assert.equal(result.status, 'completed'); assert.equal(result.effect, 'menu_dismissed');
   }
 });
+
+test('truncated snapshot keeps truncation metadata, preserves truncated bare groups and offscreen summaries, and stays actionable', () => {
+  const f = (x, y, w, h) => ({ x, y, w, h });
+  const raw = {
+    app: { name: 'Safari', bundleIdentifier: 'com.apple.Safari', pid: 88 },
+    capturedAt: 42,
+    nodeCount: 7,
+    truncated: true,
+    truncationReason: 'time_budget',
+    omittedChildrenCount: 42,
+    surface: {
+      frame: f(0, 0, 1200, 800),
+      windows: [{
+        windowID: 55,
+        title: 'Dashboard',
+        zIndex: 0,
+        frame: f(0, 0, 1200, 800),
+        tree: {
+          id: 'ax_1', role: 'AXWindow', name: 'Dashboard', frame: f(0, 0, 1200, 800), children: [
+            { id: 'ax_2', role: 'AXTextField', name: 'Address', value: 'https://dash.test', frame: f(100, 10, 800, 28) },
+            {
+              id: 'ax_3', role: 'AXWebArea', name: 'Dashboard', url: 'https://dash.test/home', frame: f(0, 60, 1200, 740),
+              truncated_children: 10,
+              children: [
+                { id: 'ax_4', role: 'AXGroup', frame: f(0, 60, 300, 740), truncated_children: 30 },
+                {
+                  id: 'ax_5', role: 'AXRow', offscreen: true, frame: f(0, 1200, 900, 40),
+                  children: [{ id: 'ax_6', role: 'AXGroup', name: 'Row 99', offscreen: true, frame: f(0, 1200, 900, 40), truncated_children: 2 }],
+                },
+              ],
+            },
+          ],
+        },
+      }],
+    },
+  };
+  const snapshot = normalizeAirpointSnapshot(raw);
+  assert.equal(snapshot.model.truncated, true);
+  assert.equal(snapshot.model.truncation_reason, 'time_budget');
+  assert.equal(snapshot.model.omitted_children_count, 42);
+  const web = snapshot.model.surface.windows[0].tree.children[1];
+  assert.equal(web.truncated_children, 10);
+  // Unnamed bare AXGroup with omitted children must remain visible, not stripped as empty layout.
+  assert.deepEqual(web.children[0], { id: 'ax_4', role: 'AXGroup', truncated_children: 30, frame: [0, 60, 300, 740] });
+  // Collapsed offscreen summary must carry the truncated child count instead of claiming full text.
+  assert.deepEqual(web.children[1], { id: 'ax_5', role: 'AXRow', offscreen: true, text: 'Row 99', truncated_children: 2 });
+  // Observed controls and surface coordinates remain actionable.
+  assert.equal(resolveAirpointElement(snapshot, 'ax_2').elementID, 'ax_2');
+  assert.equal(resolveAirpointPoint(snapshot, { x: 600, y: 400 }).windowID, 55);
+  // Delta model preserves truncation metadata and detects truncated_children changes.
+  const nextRaw = structuredClone(raw);
+  nextRaw.surface.windows[0].tree.children[1].children[0].truncated_children = 12;
+  const delta = deltaModel(snapshot.model, normalizeAirpointSnapshot(nextRaw).model);
+  assert.equal(delta.truncated, true);
+  assert.equal(delta.surface.windows[0].tree.children[0], 'ax_2');
+  assert.equal(delta.surface.windows[0].tree.children[1].children[0].truncated_children, 12);
+  // Non-truncated snapshots omit truncation fields.
+  const complete = fixture();
+  assert.equal('truncated' in complete.model, false);
+  assert.equal('truncation_reason' in complete.model, false);
+  assert.equal('omitted_children_count' in complete.model, false);
+});

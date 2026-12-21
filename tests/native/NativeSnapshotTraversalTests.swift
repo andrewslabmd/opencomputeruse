@@ -49,4 +49,83 @@ final class NativeSnapshotTraversalTests: XCTestCase {
         try FileManager.default.removeItem(at: url)
         XCTAssertThrowsError(try token.check())
     }
+    func testTimeBudgetReturnsBoundedBreadthFirstPartialTreeWithHonestTruncation() throws {
+        // Window 0 has chrome (10) + web area (20); web area has a huge table (21) with 1,000 rows
+        // alongside sibling controls (22, 23). Window 1 has a sibling panel control (30).
+        let tableRows = Array(100...1099)
+        var graph: [Int: [Int]] = [
+            0: [10, 20],
+            10: [11, 12],
+            20: [21, 22, 23],
+            21: tableRows,
+            1: [30],
+        ]
+        for row in tableRows { graph[row] = [row + 2000] }
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        var elapsed: TimeInterval = 0
+        var reads: [Int] = []
+        var omittedByNode: [Int: Int] = [:]
+        let budget = NativeSnapshotBudget(deadline: start.addingTimeInterval(10), now: { start.addingTimeInterval(elapsed) })
+        let traversal = NativeSnapshotTraversal<Int, Int, [Int]>(
+            checkCancellation: {},
+            read: { n, _ in
+                reads.append(n)
+                elapsed += 1
+                return n
+            },
+            children: { graph[$0] ?? [] },
+            encodeWithTruncation: { n, _, _, children, omitted in
+                omittedByNode[n] = omitted
+                return [n] + children.flatMap { $0 }
+            },
+            budget: budget
+        )
+        let result = try traversal.collectResult([0, 1])
+        XCTAssertTrue(result.truncated)
+        XCTAssertEqual(result.truncationReason, "time_budget")
+        // 10 reads fit before elapsed hits the 10s deadline:
+        // roots [0, 1], depth-1 [10, 20, 30], depth-2 [11, 12, 21, 22, 23].
+        // Breadth-first preserves both windows, toolbar, and web siblings before descending into the 1,000-row table.
+        XCTAssertEqual(reads, [0, 1, 10, 20, 30, 11, 12, 21, 22, 23])
+        XCTAssertEqual(result.trees[0], [0, 10, 11, 12, 20, 21, 22, 23])
+        XCTAssertEqual(result.trees[1], [1, 30])
+        XCTAssertEqual(omittedByNode[21], 1000)
+        XCTAssertEqual(omittedByNode[0], 0)
+        XCTAssertEqual(omittedByNode[10], 0)
+        XCTAssertEqual(omittedByNode[20], 0)
+        XCTAssertEqual(result.omittedChildrenCount, 1000)
+    }
+    func testCompletingExactlyAtBudgetWithoutQueuedChildrenIsNotTruncated() throws {
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        var elapsed: TimeInterval = 0
+        let budget = NativeSnapshotBudget(deadline: start.addingTimeInterval(3), now: { start.addingTimeInterval(elapsed) })
+        let traversal = NativeSnapshotTraversal<Int, Int, [Int]>(
+            checkCancellation: {},
+            read: { n, _ in elapsed += 1; return n },
+            children: { $0 == 0 ? [1, 2] : [] },
+            encodeWithTruncation: { n, _, _, children, omitted in
+                XCTAssertEqual(omitted, 0)
+                return [n] + children.flatMap { $0 }
+            },
+            budget: budget
+        )
+        let result = try traversal.collectResult([0])
+        XCTAssertFalse(result.truncated)
+        XCTAssertNil(result.truncationReason)
+        XCTAssertEqual(result.omittedChildrenCount, 0)
+        XCTAssertEqual(result.trees[0], [0, 1, 2])
+    }
+    func testRetryPolicyCapsRestartsAndStopsAtDeadline() {
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        var elapsed: TimeInterval = 0
+        let policy = NativeSnapshotRetryPolicy(
+            maxRestarts: 3,
+            budget: NativeSnapshotBudget(deadline: start.addingTimeInterval(15), now: { start.addingTimeInterval(elapsed) })
+        )
+        XCTAssertTrue(policy.shouldRetry(restarts: 0))
+        XCTAssertTrue(policy.shouldRetry(restarts: 2))
+        XCTAssertFalse(policy.shouldRetry(restarts: 3))
+        elapsed = 15
+        XCTAssertFalse(policy.shouldRetry(restarts: 0))
+    }
 }

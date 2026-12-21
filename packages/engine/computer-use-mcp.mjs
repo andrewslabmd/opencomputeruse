@@ -438,6 +438,7 @@ async function reportAirpointObservation(message, args) {
       code: "computer_use_observation",
       surface: "use",
       pid: snapshot.pid,
+      ...(snapshot.model.truncated ? { truncated: true } : {}),
       ...(captureSource ? { capture_source: captureSource } : {}),
     });
   } catch (error) {

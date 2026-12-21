@@ -146,6 +146,10 @@ async function engineFixture(t, raw, responses = {}) {
           payload = { window_id: 9 };
         }
         if (request.action === 'accessibilityInteraction') payload = { status: 'completed', behavior: 'press', native_operations: [] };
+        if (request.action === 'captureApplicationSurface' && request.preview?.path) {
+          await writeFile(request.preview.path, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+          payload = { capture_source: 'screenshot' };
+        }
         await rm(join(directory, name));
         const path = join(directory, `response-${request.id}.json`);
         await writeFile(path + '.tmp', JSON.stringify({ id: request.id, success: true, stdout: JSON.stringify(payload), ...responses[request.action] }));
@@ -259,4 +263,22 @@ test('release withdraws before cleanup, including cleanup failure, without chang
   wf.broker.reset = async () => { assert.deepEqual(await read(), []); throw Error('cleanup failed'); };
   await assert.rejects(a.request('release'), /cleanup failed/);
   assert.equal(wf.pid, 101); assert.deepEqual(await read(), []);
+});
+test('observe returns a truncated snapshot with metadata and still attaches requested screenshot', async t => {
+  const win = window(7, 0);
+  win.tree.children = [{ id: 'web7', role: 'AXWebArea', name: 'Dashboard', frame: { x: 0, y: 0, w: 100, h: 100 }, truncated_children: 120 }];
+  const raw = { ...snapshot([win]), truncated: true, truncationReason: 'time_budget', omittedChildrenCount: 120 };
+  const { broker } = await engineFixture(t, raw);
+  await broker.start();
+  const result = await broker.request('tools/call', { name: 'use_observe', arguments: { app_target: 'Safari', include_screenshot: true } });
+  assert.equal(result.isError, undefined);
+  assert.equal(result._meta.truncated, true);
+  assert.equal(result._meta.capture_source, 'screenshot');
+  const parsed = JSON.parse(result.content[0].text);
+  assert.equal(parsed.status, 'observed');
+  assert.equal(parsed.snapshot.truncated, true);
+  assert.equal(parsed.snapshot.truncation_reason, 'time_budget');
+  assert.equal(parsed.snapshot.omitted_children_count, 120);
+  assert.equal(parsed.snapshot.surface.windows[0].tree.children[0].truncated_children, 120);
+  assert.equal(result.content[1].type, 'image');
 });

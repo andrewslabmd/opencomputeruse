@@ -26,56 +26,150 @@ struct NativeSnapshotElement: Hashable {
     func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
 }
 
-private struct SnapshotTraversalFrame<Element, Input, Output> {
+struct NativeSnapshotBudget {
+    let deadline: Date?
+    let maxNodes: Int?
+    let now: () -> Date
+
+    init(deadline: Date? = nil, maxNodes: Int? = nil, now: @escaping () -> Date = Date.init) {
+        self.deadline = deadline
+        self.maxNodes = maxNodes
+        self.now = now
+    }
+
+    func exceeded(nodeCount: Int) -> String? {
+        if let maxNodes, nodeCount >= maxNodes { return "node_budget" }
+        if let deadline, now() >= deadline { return "time_budget" }
+        return nil
+    }
+}
+
+struct NativeSnapshotRetryPolicy {
+    let maxRestarts: Int
+    let budget: NativeSnapshotBudget
+
+    func shouldRetry(restarts: Int) -> Bool {
+        restarts < maxRestarts && budget.exceeded(nodeCount: 0) == nil
+    }
+}
+
+struct NativeSnapshotTraversalResult<Output> {
+    let trees: [Output?]
+    let truncated: Bool
+    let truncationReason: String?
+    let omittedChildrenCount: Int
+}
+
+private struct VisitedSnapshotNode<Element, Input> {
     let element: Element
     let input: Input
     let depth: Int
-    let children: [Element]
-    var nextChild = 0
-    var outputs: [Output] = []
+    var childIndices: [Int] = []
+    var omittedChildren = 0
 }
 
-// Iterative postorder avoids a traversal depth ceiling and native stack growth.
-// Inventory every root before entering document content. Nothing is published
-// if a read/cancellation fails; cycles/shared references are visited once.
+// Iterative breadth-first collection avoids a traversal depth ceiling and native
+// stack growth, inventories every root before entering document content, and
+// preserves window chrome and top-level controls across windows if a wall-clock
+// budget stops collection early. Nothing is published if a read/cancellation
+// fails; cycles and shared references are visited once.
 struct NativeSnapshotTraversal<Element: Hashable, Input, Output> {
     let checkCancellation: () throws -> Void
     let read: (Element, Input?) throws -> Input
     let children: (Input) -> [Element]
-    let encode: (Element, Input, Int, [Output]) throws -> Output?
+    let encode: (Element, Input, Int, [Output], Int) throws -> Output?
+    let budget: NativeSnapshotBudget
+
+    init(
+        checkCancellation: @escaping () throws -> Void,
+        read: @escaping (Element, Input?) throws -> Input,
+        children: @escaping (Input) -> [Element],
+        encode: @escaping (Element, Input, Int, [Output]) throws -> Output?,
+        budget: NativeSnapshotBudget = .init()
+    ) {
+        self.checkCancellation = checkCancellation
+        self.read = read
+        self.children = children
+        self.encode = { element, input, depth, children, _ in try encode(element, input, depth, children) }
+        self.budget = budget
+    }
+
+    init(
+        checkCancellation: @escaping () throws -> Void,
+        read: @escaping (Element, Input?) throws -> Input,
+        children: @escaping (Input) -> [Element],
+        encodeWithTruncation: @escaping (Element, Input, Int, [Output], Int) throws -> Output?,
+        budget: NativeSnapshotBudget = .init()
+    ) {
+        self.checkCancellation = checkCancellation
+        self.read = read
+        self.children = children
+        self.encode = encodeWithTruncation
+        self.budget = budget
+    }
 
     func collect(_ roots: [Element]) throws -> [Output?] {
+        try collectResult(roots).trees
+    }
+
+    func collectResult(_ roots: [Element]) throws -> NativeSnapshotTraversalResult<Output> {
         var seen = Set<Element>()
-        var prepared: [SnapshotTraversalFrame<Element, Input, Output>] = []
+        var nodes: [VisitedSnapshotNode<Element, Input>] = []
+        var rootIndices: [Int] = []
         for root in roots {
             try checkCancellation()
             guard seen.insert(root).inserted else {
                 throw NativeProcessIdentityFailure(message: "The snapshot contains duplicate window roots.")
             }
             let input = try read(root, nil)
-            prepared.append(.init(element: root, input: input, depth: 0, children: children(input)))
+            let index = nodes.count
+            nodes.append(VisitedSnapshotNode(element: root, input: input, depth: 0))
+            rootIndices.append(index)
         }
-        var result: [Output?] = []
-        for root in prepared {
-            var stack = [root]
-            while !stack.isEmpty {
-                try checkCancellation()
-                let i = stack.count - 1
-                if stack[i].nextChild < stack[i].children.count {
-                    let child = stack[i].children[stack[i].nextChild]
-                    stack[i].nextChild += 1
-                    guard seen.insert(child).inserted else { continue }
-                    let input = try read(child, stack[i].input)
-                    stack.append(.init(element: child, input: input, depth: stack[i].depth + 1, children: children(input)))
-                } else {
-                    let frame = stack.removeLast()
-                    let output = try encode(frame.element, frame.input, frame.depth, frame.outputs)
-                    if stack.isEmpty { result.append(output) }
-                    else if let output { stack[stack.count - 1].outputs.append(output) }
-                }
+        var queue: [(parentIndex: Int, element: Element)] = []
+        for rootIndex in rootIndices {
+            for child in children(nodes[rootIndex].input) where seen.insert(child).inserted {
+                queue.append((parentIndex: rootIndex, element: child))
             }
         }
-        return result
+        var head = 0
+        var truncationReason: String?
+        while head < queue.count {
+            try checkCancellation()
+            if let reason = budget.exceeded(nodeCount: nodes.count) {
+                truncationReason = reason
+                break
+            }
+            let item = queue[head]
+            head += 1
+            let input = try read(item.element, nodes[item.parentIndex].input)
+            let index = nodes.count
+            nodes.append(VisitedSnapshotNode(element: item.element, input: input, depth: nodes[item.parentIndex].depth + 1))
+            nodes[item.parentIndex].childIndices.append(index)
+            for child in children(input) where seen.insert(child).inserted {
+                queue.append((parentIndex: index, element: child))
+            }
+        }
+        var omittedChildrenCount = 0
+        if head < queue.count {
+            for remaining in head ..< queue.count {
+                nodes[queue[remaining].parentIndex].omittedChildren += 1
+                omittedChildrenCount += 1
+            }
+        }
+        var encoded = Array<Output?>(repeating: nil, count: nodes.count)
+        for index in stride(from: nodes.count - 1, through: 0, by: -1) {
+            try checkCancellation()
+            let node = nodes[index]
+            let childOutputs = node.childIndices.compactMap { encoded[$0] }
+            encoded[index] = try encode(node.element, node.input, node.depth, childOutputs, node.omittedChildren)
+        }
+        return NativeSnapshotTraversalResult(
+            trees: rootIndices.map { encoded[$0] },
+            truncated: truncationReason != nil,
+            truncationReason: truncationReason,
+            omittedChildrenCount: omittedChildrenCount
+        )
     }
 }
 

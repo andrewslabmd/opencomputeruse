@@ -53,6 +53,7 @@ function normalizeNode(node, origin) {
   if (Array.isArray(node.selection_style)) normalized.selection_style = node.selection_style;
   if (frame) normalized.frame = frame;
   if (node.offscreen === true) normalized.offscreen = true;
+  if (Number.isInteger(node.truncated_children) && node.truncated_children > 0) normalized.truncated_children = node.truncated_children;
   const children = (Array.isArray(node.children) ? node.children : [])
     .map((child) => normalizeNode(child, origin))
     .filter(Boolean);
@@ -86,9 +87,10 @@ const summaryText = (node, origin) => {
 };
 const allOffscreen = node => node.offscreen === true && (node.children ?? []).every(allOffscreen);
 const anyTrue = (node, key) => node[key] === true || (node.children ?? []).some(child => anyTrue(child, key));
+const sumTruncatedChildren = node => (node.truncated_children ?? 0) + (node.children ?? []).reduce((sum, child) => sum + sumTruncatedChildren(child), 0);
 const frameArray = frame => [frame.x, frame.y, frame.width, frame.height];
 const sameFrame = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-const carriesState = node => ["name", "value", "identifier", "url", "document", "selection_range", "selection_style"].some(key => node[key] !== undefined) ||
+const carriesState = node => ["name", "value", "identifier", "url", "document", "selection_range", "selection_style", "truncated_children"].some(key => node[key] !== undefined) ||
   node.focused === true || node.selected === true || node.enabled === false;
 // A web layout group (div) with no subrole beyond AXEmptyGroup and no text or
 // state. Its native identity and any operation it owns remain in the internal
@@ -119,9 +121,11 @@ function modelNode(node, parent, origin) {
     const text = summaryText(node, origin);
     if (text) output.text = text;
     for (const key of ["selected", "focused"]) if (anyTrue(node, key)) output[key] = true;
+    const omitted = sumTruncatedChildren(node);
+    if (omitted > 0) output.truncated_children = omitted;
     return output;
   }
-  for (const key of ["subrole", "name", "value", "identifier", "url", "document", "enabled", "focused"]) {
+  for (const key of ["subrole", "name", "value", "identifier", "url", "document", "enabled", "focused", "truncated_children"]) {
     if (node[key] !== undefined) output[key] = node[key];
   }
   const page = node.role === "AXWebArea" && node.url ? webOrigin(node.url) : undefined;
@@ -233,6 +237,11 @@ export function normalizeAirpointSnapshot(raw) {
     },
     captured_at: raw.capturedAt,
     ...(raw.collectionRestarts ? { collection_restarts: raw.collectionRestarts } : {}),
+    ...(raw.truncated === true ? {
+      truncated: true,
+      ...(meaningfulString(raw.truncationReason) ? { truncation_reason: meaningfulString(raw.truncationReason) } : {}),
+      ...(Number.isInteger(raw.omittedChildrenCount) && raw.omittedChildrenCount > 0 ? { omitted_children_count: raw.omittedChildrenCount } : {}),
+    } : {}),
     node_count: raw.nodeCount,
     coordinate_space: {
       origin: "application-surface",

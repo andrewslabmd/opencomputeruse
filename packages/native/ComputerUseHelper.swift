@@ -95,6 +95,7 @@ private struct AccessibilitySnapshotNode: Encodable {
     let selection_style: [AccessibilitySelectionStyle]?
     let frame: AccessibilitySnapshotFrame?
     let offscreen: Bool?
+    let truncated_children: Int?
     let children: [AccessibilitySnapshotNode]?
 }
 
@@ -133,6 +134,9 @@ private struct TargetedAccessibilitySnapshot: Encodable {
     let surface: AccessibilitySnapshotSurface
     let capturedAt: UInt64
     let nodeCount: Int
+    var truncated: Bool? = nil
+    var truncationReason: String? = nil
+    var omittedChildrenCount: Int? = nil
     let preservation: AccessibilitySnapshotPreservation?
 }
 
@@ -803,11 +807,17 @@ private final class ComputerUseHelper {
         return HelperResponse(id: request.id, granted: nil, success: true, stdout: output, stderr: nil, error: nil)
     }
 
+    private static let snapshotCollectionBudget: TimeInterval = 15
+    private static let snapshotMaxRestarts = 3
+    private static let keyboardReceiverScanBudget: TimeInterval = 1.5
+
     private func accessibilitySnapshot(_ request: HelperRequest) -> HelperResponse {
+        let budget = NativeSnapshotBudget(deadline: Date(timeIntervalSinceNow: Self.snapshotCollectionBudget))
+        let retryPolicy = NativeSnapshotRetryPolicy(maxRestarts: Self.snapshotMaxRestarts, budget: budget)
         var pinned: NativeProcessIdentity?
         var restarts = 0
         while true {
-            var response = self.accessibilitySnapshotAttempt(request, retryIdentity: pinned)
+            var response = self.accessibilitySnapshotAttempt(request, retryIdentity: pinned, budget: budget)
             guard let retry = response.retrySnapshotIdentity else {
                 if restarts > 0, response.success == true, let text = response.stdout,
                    var result = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] {
@@ -819,6 +829,9 @@ private final class ComputerUseHelper {
                 }
                 return response
             }
+            guard retryPolicy.shouldRetry(restarts: restarts) else {
+                return response
+            }
             pinned = retry; restarts += 1
             do { try nativeCancellation?.check() }
             catch { return captureResponse(id: request.id, error: error.localizedDescription) }
@@ -826,7 +839,7 @@ private final class ComputerUseHelper {
         }
     }
 
-    private func accessibilitySnapshotAttempt(_ request: HelperRequest, retryIdentity: NativeProcessIdentity?) -> HelperResponse {
+    private func accessibilitySnapshotAttempt(_ request: HelperRequest, retryIdentity: NativeProcessIdentity?, budget: NativeSnapshotBudget) -> HelperResponse {
         guard AXIsProcessTrusted() else {
             return self.captureResponse(
                 id: request.id,
@@ -925,7 +938,8 @@ private final class ComputerUseHelper {
         }
         let surfaceWindows = surface.accessibilityWindows
         let keyboardWindows = Dictionary(uniqueKeysWithValues: surfaceWindows.map { ($0.windowID, $0.element) })
-        let observedKeyboardReceiver = try? readKeyboardReceiver(processID, windows: keyboardWindows)
+        let keyboardScanDeadline = min(budget.deadline ?? .distantFuture, Date(timeIntervalSinceNow: Self.keyboardReceiverScanBudget))
+        let observedKeyboardReceiver = try? readKeyboardReceiver(processID, windows: keyboardWindows, deadline: keyboardScanDeadline)
 
         let priorElements = self.snapshotProcessIdentity == processIdentity ? self.snapshotElements : [:]
         self.invalidateSnapshot()
@@ -934,6 +948,7 @@ private final class ComputerUseHelper {
         }
         var nodeCount = 0
         var encodedWindows: [AccessibilitySnapshotWindow] = []
+        let collected: NativeSnapshotTraversalResult<AccessibilitySnapshotNode>
         do {
             let traversal = NativeSnapshotTraversal<NativeSnapshotElement, SnapshotNodeInput, AccessibilitySnapshotNode>(
                 checkCancellation: { try self.nativeCancellation?.check() },
@@ -945,11 +960,12 @@ private final class ComputerUseHelper {
                         clipRect: parent?.childClipRect)
                 },
                 children: { $0.attributes.children.map { NativeSnapshotElement(element: $0) } },
-                encode: { handle, input, depth, children in
-                    self.encodeAccessibilitySnapshotNode(handle.element, input: input, depth: depth, children: children)
-                })
-            let trees = try traversal.collect(surfaceWindows.map { NativeSnapshotElement(element: $0.element) })
-            for (window, tree) in zip(surfaceWindows, trees) {
+                encodeWithTruncation: { handle, input, depth, children, omittedChildren in
+                    self.encodeAccessibilitySnapshotNode(handle.element, input: input, depth: depth, children: children, omittedChildren: omittedChildren)
+                },
+                budget: budget)
+            collected = try traversal.collectResult(surfaceWindows.map { NativeSnapshotElement(element: $0.element) })
+            for (window, tree) in zip(surfaceWindows, collected.trees) {
                 guard let tree else { throw NativeProcessIdentityFailure(message: "A requested window produced no usable tree.") }
                 encodedWindows.append(.init(windowID: window.windowID, title: window.title,
                     frame: self.snapshotFrame(window.frame), zIndex: window.zIndex, tree: tree))
@@ -1006,6 +1022,9 @@ private final class ComputerUseHelper {
             ),
             capturedAt: capturedAt,
             nodeCount: nodeCount,
+            truncated: collected.truncated ? true : nil,
+            truncationReason: collected.truncationReason,
+            omittedChildrenCount: collected.omittedChildrenCount > 0 ? collected.omittedChildrenCount : nil,
             preservation: AccessibilitySnapshotPreservation(
                 frontmostApplicationUnchanged: frontmostBefore
                     == NativeAppTarget.frontmostPID(),
@@ -1045,9 +1064,12 @@ private final class ComputerUseHelper {
         self.snapshotProcessIdentity = processIdentity
         // A focus transition during collection does not invalidate the AX tree,
         // but it cannot authorize a shortcut to an unobserved receiver.
-        let currentKeyboardReceiver = try? readKeyboardReceiver(processID, windows: keyboardWindows)
         if let observedKeyboardReceiver,
            snapshotKeyboardWindowIDs.contains(observedKeyboardReceiver.windowID),
+           let currentKeyboardReceiver = try? readKeyboardReceiver(
+               processID, windows: keyboardWindows,
+               deadline: Date(timeIntervalSinceNow: Self.keyboardReceiverScanBudget)
+           ),
            observedKeyboardReceiver.matches(currentKeyboardReceiver, equal: { CFEqual($0, $1) }) {
             snapshotKeyboardReceiver = observedKeyboardReceiver
         } else { snapshotKeyboardReceiver = nil }
@@ -1321,7 +1343,7 @@ private final class ComputerUseHelper {
         } catch { return self.captureResponse(id: request.id, error: error.localizedDescription) }
     }
 
-    private func readKeyboardReceiver(_ pid: pid_t, windows: [CGWindowID: AXUIElement], requireMenu: Bool = false) throws -> NativeKeyboardReceiver<AXUIElement>? {
+    private func readKeyboardReceiver(_ pid: pid_t, windows: [CGWindowID: AXUIElement], requireMenu: Bool = false, deadline: Date? = nil) throws -> NativeKeyboardReceiver<AXUIElement>? {
         let app = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(app, 2)
         func read(_ name: String) throws -> AXUIElement? {
@@ -1360,10 +1382,12 @@ private final class ComputerUseHelper {
             var pending = [root], seen: [CFHashCode: [AXUIElement]] = [:], count = 0
             while let candidate = pending.popLast() {
                 try nativeCancellation?.check()
+                if let deadline, Date() >= deadline { return nil }
                 let hash = CFHash(candidate)
                 guard !(seen[hash]?.contains(where: { CFEqual($0, candidate) }) ?? false) else { continue }
                 seen[hash, default: []].append(candidate); count += 1
                 guard count <= 10_000 else { return nil }
+                _ = AXUIElementSetMessagingTimeout(candidate, 2)
                 guard let role = stringAttribute(candidate, kAXRoleAttribute as CFString) else { return nil }
                 var rawChildren: CFTypeRef?
                 let error = AXUIElementCopyAttributeValue(candidate, kAXChildrenAttribute as CFString, &rawChildren)
@@ -1826,7 +1850,7 @@ private final class ComputerUseHelper {
 
     private func encodeAccessibilitySnapshotNode(
         _ element: AXUIElement, input: SnapshotNodeInput, depth: Int,
-        children: [AccessibilitySnapshotNode]
+        children: [AccessibilitySnapshotNode], omittedChildren: Int = 0
     ) -> AccessibilitySnapshotNode? {
         let attributes = input.attributes
         let role = attributes.string("AXRole") ?? "AXUnknown"
@@ -1850,7 +1874,7 @@ private final class ComputerUseHelper {
         let rawFrame = attributes.frame
         let isOffscreen = rawFrame.map { frame in NativeSnapshotViewport.own(role: role, inherited: input.clipRect).map { !$0.intersects(frame) } ?? false } ?? false
 
-        if role == kAXStaticTextRole as String, name == nil {
+        if role == kAXStaticTextRole as String, name == nil, omittedChildren == 0 {
             return nil
         }
         // An unnamed group can own native actions (for example AXOpen). Its
@@ -1888,6 +1912,7 @@ private final class ComputerUseHelper {
                 )
             },
             offscreen: isOffscreen ? true : nil,
+            truncated_children: omittedChildren > 0 ? omittedChildren : nil,
             children: children.isEmpty ? nil : children
         )
     }
