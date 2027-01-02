@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1 — 2027-01-01
+
+[Large Safari pages no longer time out (#15)](https://github.com/andrewslabmd/opencomputeruse/releases/tag/v0.2.1):
+observation now bounds accessibility tree walks and returns a usable partial
+snapshot (with truncation metadata and screenshot) instead of timing out after
+30 seconds. Locked Macs report that the session is locked instead of `0 AX roots`,
+keyboard dispatch explains when Secure Event Input hides delivery receipts
+while still delivering keys, scroll actions target the nearest scrollable area,
+and exit observation recovery handles offscreen targets cleanly. Updated
+`fast-uri` to `3.1.9` in `pnpm-lock.yaml`.
+
 ## 0.2.0 — 2026-11-03
 
 [Watch your agents live](https://github.com/andrewslabmd/opencomputeruse/releases/tag/v0.2.0)
